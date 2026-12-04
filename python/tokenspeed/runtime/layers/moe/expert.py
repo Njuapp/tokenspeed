@@ -115,6 +115,7 @@ class MoELayer(torch.nn.Module):
         internal_activation_dtype_override: str | None = None,
         persistent_max_num_tokens_per_gpu: int | None = None,
         input_dtype: torch.dtype | None = None,
+        ep_mapping=None,
     ):
         super().__init__()
         self.layer_index = layer_index
@@ -400,7 +401,21 @@ class MoELayer(torch.nn.Module):
                 "low_latency_max_num_tokens_per_gpu"
             ]
         elif moe_backend == "mega_moe":
-            mapping = global_server_args_dict["mapping"]
+            # ep_mapping: the mapping of a stack whose expert group is not the
+            # process-wide one (a DSpark draft on its node's ranks under
+            # TOKENSPEED_DSPARK_NODE_LOCAL_MOE); None for every other layer.
+            mapping = (
+                global_server_args_dict["mapping"] if ep_mapping is None else ep_mapping
+            )
+            if ep_mapping is not None and (
+                mapping.moe.ep_rank != self.ep_rank
+                or mapping.moe.ep_size != self.ep_size
+            ):
+                raise ValueError(
+                    f"{self.prefix!s}: EP rank {self.ep_rank} of {self.ep_size} is "
+                    f"not the given mapping's {mapping.moe.ep_rank} of "
+                    f"{mapping.moe.ep_size}"
+                )
             process_group = pg_manager.get_device_process_group(mapping.moe.ep_group)
             # A fused kernel reads its node peers over NVLink and has to know
             # where the EP group crosses a node boundary (Hopper: NCCL GIN).
@@ -415,7 +430,9 @@ class MoELayer(torch.nn.Module):
         if combine_order == "slot" and self.ep_size > 1:
             # The leaf folds the per-route outputs over the EP device group;
             # it is the fold's group whatever the plan's solution.
-            mapping = global_server_args_dict["mapping"]
+            mapping = (
+                global_server_args_dict["mapping"] if ep_mapping is None else ep_mapping
+            )
             process_group = pg_manager.get_device_process_group(mapping.moe.ep_group)
         precision_policy = routing_config.get("precision_policy", "default")
         output_scale = float(routing_config.get("output_scale", 1.0))
@@ -565,6 +582,16 @@ class MoELayer(torch.nn.Module):
             "moe_cutlass_fused_finalize"
         ]
         self.plan["ep_ranks_per_node"] = ep_ranks_per_node
+        if ep_mapping is not None and process_group is not None:
+            # Read by the Hopper MegaMoE weight preprocessor, which reports
+            # the FlashInfer path a stack on a group of its own took.
+            self.plan["own_ep_group"] = tuple(ep_mapping.moe.ep_group)
+            logger.info(
+                f"{self.prefix!s}: MoE layer {layer_index} on its own EP group "
+                f"{self.plan['own_ep_group']} (EP rank {self.ep_rank} of "
+                f"{self.ep_size}, {ep_ranks_per_node} per node; "
+                f"{self.num_local_experts} of {num_experts} experts on this rank)"
+            )
         if precision_policy == "bf16_route_accum_fp32":
             if self.plan["apply_kernel_name"] != "triton_bf16_precomputed_moe_apply":
                 raise ValueError(

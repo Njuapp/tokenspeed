@@ -211,6 +211,20 @@ experts over the EP ranks, with or without replica slots, and
 `TOKENSPEED_MOE_LOAD_PROFILE=<directory>` records the load a file is solved
 from; see `acceptance/README.md`.
 
+Draft model on a node-local expert group: `TOKENSPEED_DSPARK_NODE_LOCAL_MOE=1`
+(experimental, default off; export it for every rank process on both nodes)
+runs the DSpark draft's MoE on one expert group per node (the node's 8 ranks,
+every node holding all of the draft's experts) while the target keeps the
+16-rank group. The draft's three launches of a decode step then stay inside
+the node (FlashInfer's single-node path next to the cross-node one in the same
+process). Measured 2026-12-02 on two 78-SM nodes, real text with a permutation
+placement: a decode step gets 0.33 / 0.37 / 0.38 / 0.43 / 0.19 ms shorter at
+1 / 2 / 4 / 8 / 16 requests per GPU (the draft's launches cost 150-180 us
+less per step, the same as at EP8) with an unchanged acceptance length; each
+GPU holds 16 instead of 8 draft experts per stage. No effect on a one-node
+engine. A rank that does not see the variable while its peers do stops the
+start with a message instead of hanging.
+
 Status: the kernel and the adapter (`test_flashinfer_hopper_mega_moe.py`,
 internode and expert-map cases) pass at EP16 on two 8-GPU nodes of 78-SM
 H100s, and the full server has run there as one aggregated engine on real

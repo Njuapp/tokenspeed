@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 import math
+from copy import copy
 from functools import cached_property
 
 Group = tuple[int, ...]
@@ -640,6 +641,10 @@ def _resolve_lm_head_tp_size(
 
 class Mapping(MappingBase):
 
+    # True only on the copy ``with_node_local_moe`` returns: its ``moe`` is
+    # not the stage's MoE layout but one expert group per node.
+    node_local_moe = False
+
     def __init__(
         self,
         rank: int | None = None,
@@ -827,6 +832,53 @@ class Mapping(MappingBase):
     @cached_property
     def gpu_id(self) -> int:
         return self.base_gpu_id + self.local_rank * self.gpu_id_step
+
+    def with_node_local_moe(self) -> "Mapping":
+        """A copy of this mapping whose MoE expert group is this rank's node.
+
+        For a model stack that keeps its experts inside one node while the
+        stage's own MoE group spans several (the DSpark draft under
+        TOKENSPEED_DSPARK_NODE_LOCAL_MOE). The copy's ``moe`` has EP size
+        ``nprocs_per_node`` and one replica of the experts per node, so
+        ``moe.ep_rank`` is the rank inside the node and ``moe.ep_group`` the
+        node's ranks. Every other layout is shared with this mapping, which is
+        left as it is.
+
+        Raises:
+            ValueError: The MoE group does not span whole nodes of
+                ``nprocs_per_node`` consecutive ranks.
+        """
+        moe = self.moe
+        per_node = self.nprocs_per_node
+        if (
+            self.pp_size != 1
+            or self.mqcp_size != 1
+            or moe.tp_size != 1
+            or moe.ep_size <= per_node
+            or moe.ep_size % per_node
+        ):
+            raise ValueError(
+                "a node-local MoE group needs PP 1, no MQCP, MoE TP 1 and an EP "
+                f"group of several whole nodes; got pp={self.pp_size}, "
+                f"mqcp={self.mqcp_size}, MoE tp={moe.tp_size}, ep={moe.ep_size} "
+                f"with {per_node} ranks per node"
+            )
+        local = copy(self)
+        local.moe = MoeLayerMapping(
+            rank=self.rank,
+            world_size=moe.world_size,
+            tp_size=1,
+            ep_size=per_node,
+            dp_size=None,
+        )
+        node_start = self.node_rank * per_node
+        if tuple(local.moe.ep_group) != tuple(range(node_start, node_start + per_node)):
+            raise ValueError(
+                f"node-local MoE group {tuple(local.moe.ep_group)} of rank "
+                f"{self.rank} is not node {self.node_rank}'s {per_node} ranks"
+            )
+        local.node_local_moe = True
+        return local
 
     def __repr__(self) -> str:
         rank_str = str(self._rank) if self._rank is not None else "?"

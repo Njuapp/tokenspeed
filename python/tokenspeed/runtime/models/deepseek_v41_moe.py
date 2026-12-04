@@ -381,6 +381,10 @@ class DeepseekV4MoE(nn.Module):
             self.num_expert_slots = config.n_routed_experts
         if not self.use_mega_moe or self.num_expert_slots % mapping.moe.ep_size:
             self.num_expert_slots = config.n_routed_experts
+        # Set only on the mapping a DSpark draft is built with under
+        # TOKENSPEED_DSPARK_NODE_LOCAL_MOE: this stack's expert group is the
+        # rank's node, not the process-wide MoE group.
+        node_local_moe = bool(getattr(mapping, "node_local_moe", False))
         self.experts = MoELayer(
             top_k=config.num_experts_per_tok,
             num_experts=self.num_expert_slots,
@@ -406,6 +410,9 @@ class DeepseekV4MoE(nn.Module):
             persistent_max_num_tokens_per_gpu=(
                 _deepseek_v4_mega_moe_max_num_tokens() if self.use_mega_moe else None
             ),
+            # None: the layer takes its EP process group from the process-wide
+            # mapping, as before.
+            ep_mapping=mapping if node_local_moe else None,
         )
         self.topk = DeepseekV4TopK(
             top_k=config.num_experts_per_tok,
@@ -442,6 +449,7 @@ class DeepseekV4MoE(nn.Module):
                     mapping.moe.has_tp_ep
                     and mapping.attn.tp_size != mapping.moe.tp_ep_size
                 ),
+                node_local=node_local_moe,
             )
         )
 

@@ -1874,13 +1874,21 @@ if platform.is_nvidia:
         dispatch_warps: int = 4,
         store_offload: bool = False,
         folded: bool = False,
+        dedup_dispatch: bool = False,
+        tail_split_pairs: bool = False,
+        compact_pull_buffer: bool = False,
+        dispatch_pull_rotate: bool = False,
+        fc2_row_store: bool | None = None,
+        warpgroup_reg_budget: tuple[int, int, int] | None = None,
+        solo_dispatch_preamble: bool = False,
+        early_cta_exit: bool = False,
     ) -> dict:
         """One complete FlashInfer MXFP4 fused tactic (``knobs=`` of a workspace).
 
         ``folded`` is FlashInfer's large-tile layout: one dispatch warp, folded
         producer warps and early FC1 publication.
         """
-        return {
+        tactic: dict = {
             "mma_tiler_mnk": tile,
             "cluster_shape_mnk": cluster,
             "group_hint": group_hint,
@@ -1893,49 +1901,141 @@ if platform.is_nvidia:
             "in_kernel_fc2_reduce": False,
             "combine_format": "bf16",
             "grouped_token_back": False,
-            "dedup_dispatch": False,
+            "dedup_dispatch": dedup_dispatch,
             "active_dispatch_warps": 1 if folded else dispatch_warps,
             "fc1_store_offload": False if folded else store_offload,
             "fc1_early_done_publish": folded,
             "fold_producer_warps": folded,
+            "fc2_tail_n8": False,
+            "fc1_ready_mode": "tile",
+            "tail_split_pairs": tail_split_pairs,
         }
+        if compact_pull_buffer:
+            tactic["compact_pull_buffer"] = True
+        if dispatch_pull_rotate:
+            tactic["dispatch_pull_rotate"] = True
+        if fc2_row_store is not None:
+            tactic["fc2_row_store"] = fc2_row_store
+        if warpgroup_reg_budget is not None:
+            tactic["warpgroup_reg_budget"] = warpgroup_reg_budget
+        if solo_dispatch_preamble:
+            tactic["solo_dispatch_preamble"] = True
+        if early_cta_exit:
+            tactic["early_cta_exit"] = True
+        return tactic
 
     # Tactics measured on a 78-SM Hopper (H20) for DeepSeek-V4.1-Flash's routed
     # experts (hidden 5120, intermediate 2304, 384 experts, top-6), keyed by
     # (SM count, EP size, EP ranks per node) and then by the workspace's row
-    # capacity. Each entry was kept only where it beat FlashInfer's own choice
-    # on balanced and on power-law routes and did not lose on uniform ones; a
-    # capacity, device or shape that is not listed keeps FlashInfer's heuristic.
-    #
-    # The token tile follows the rows an expert sees (N16 up to about 16 rows,
-    # N32 up to 32, folded N64 above). At EP16 an expert sees twice the rows of
-    # the same capacity at EP8, so the tile grows one capacity earlier.
+    # capacity. Tuned on uniform + power-law (2026-12-02) and refined with
+    # PR #10117 / #10124 decode forms (N8, fc2_row_store, warpgroup_reg_budget,
+    # single-node solo preamble / early exit) on 2026-12-04.
     _HOPPER_MEGA_MOE_TACTIC_SHAPE = (5120, 2304, 384, 6)
+    _N8 = (256, 8, 256)
     _N16 = (256, 16, 256)
-    _N32 = (256, 32, 128)
+    _N32 = (256, 32, 256)
+    _N64 = (256, 64, 256)
+    _N80 = (256, 80, 256)
+    _REG184 = (184, 96, 48)
+    _REG200 = (200, 72, 40)
     _HOPPER_MEGA_MOE_TACTICS: dict[tuple[int, int, int], dict[int, dict]] = {
-        # EP8 on one node (48 experts per GPU). FlashInfer's defaults are within
-        # 3% of the best everywhere; these three were better on every route.
+        # EP8 on one node (48 experts per GPU).
         (78, 8, 8): {
-            32: _hopper_mega_moe_tactic(_N16, (2, 1, 1), 512, stages=2),
-            64: _hopper_mega_moe_tactic(_N16, (2, 1, 1), 156, store_offload=True),
-            192: _hopper_mega_moe_tactic((256, 32, 256), (2, 1, 1), 156, folded=True),
+            8: _hopper_mega_moe_tactic(
+                _N8, (2, 1, 1), 132, load_balance="static", store_offload=True,
+                fc2_row_store=False, solo_dispatch_preamble=True, early_cta_exit=True,
+            ),
+            16: _hopper_mega_moe_tactic(
+                _N16, (1, 1, 1), 330, store_offload=True,
+                fc2_row_store=False, solo_dispatch_preamble=True, early_cta_exit=True,
+            ),
+            32: _hopper_mega_moe_tactic(
+                _N8, (1, 1, 1), 330, store_offload=True, fc2_row_store=False,
+            ),
+            64: _hopper_mega_moe_tactic(
+                _N16, (1, 1, 1), 330, store_offload=True, fc2_row_store=False,
+            ),
+            128: _hopper_mega_moe_tactic(
+                _N32, (1, 1, 1), 468, store_offload=True,
+                fc2_row_store=True, warpgroup_reg_budget=_REG184,
+            ),
+            256: _hopper_mega_moe_tactic(
+                _N32, (1, 1, 1), 330, dispatch_warps=2, store_offload=True,
+                compact_pull_buffer=True, fc2_row_store=True, warpgroup_reg_budget=_REG184,
+            ),
+            512: _hopper_mega_moe_tactic(_N32, (2, 1, 1), 312, folded=True),
+            1024: _hopper_mega_moe_tactic(
+                _N64, (2, 1, 1), 512, compact_pull_buffer=True,
+            ),
+            2048: _hopper_mega_moe_tactic(
+                _N64, (1, 2, 1), 528, dispatch_warps=2,
+                tail_split_pairs=True, compact_pull_buffer=True,
+            ),
+            4096: _hopper_mega_moe_tactic(
+                _N64, (1, 2, 1), 528, dispatch_warps=2,
+                tail_split_pairs=True, compact_pull_buffer=True,
+            ),
+            8192: _hopper_mega_moe_tactic(
+                _N64, (1, 2, 1), 528,
+                tail_split_pairs=True, compact_pull_buffer=True,
+            ),
+            16384: _hopper_mega_moe_tactic(
+                _N80, (1, 2, 1), 330, folded=True, dedup_dispatch=True,
+                tail_split_pairs=True, compact_pull_buffer=True, dispatch_pull_rotate=True,
+            ),
+            32768: _hopper_mega_moe_tactic(
+                _N80, (1, 2, 1), 330, folded=True, dedup_dispatch=True,
+                tail_split_pairs=True, compact_pull_buffer=True, dispatch_pull_rotate=True,
+            ),
         },
         # EP16 on two nodes of eight (24 experts per GPU).
         (78, 16, 8): {
             8: _hopper_mega_moe_tactic(
-                _N16, (2, 1, 1), 396, stages=2, load_balance="static"
+                _N8, (2, 1, 1), 468, dispatch_warps=2, store_offload=True,
+                fc2_row_store=False,
             ),
-            16: _hopper_mega_moe_tactic(_N16, (2, 1, 1), 468),
-            32: _hopper_mega_moe_tactic(_N16, (2, 1, 1), 468),
-            64: _hopper_mega_moe_tactic(_N16, (2, 1, 1), 468),
-            96: _hopper_mega_moe_tactic(
-                _N32, (1, 1, 1), 330, dispatch_warps=2, store_offload=True
+            16: _hopper_mega_moe_tactic(
+                _N16, (2, 1, 1), 512, stages=2, dispatch_warps=1,
+                fc2_row_store=False, warpgroup_reg_budget=_REG184,
+            ),
+            32: _hopper_mega_moe_tactic(
+                _N16, (1, 1, 1), 330, dispatch_warps=2, store_offload=True,
+                fc2_row_store=False, warpgroup_reg_budget=_REG184,
+            ),
+            64: _hopper_mega_moe_tactic(
+                _N32, (1, 1, 1), 468, dispatch_warps=4, store_offload=True,
+                fc2_row_store=True, warpgroup_reg_budget=_REG200,
             ),
             128: _hopper_mega_moe_tactic(
-                _N32, (1, 1, 1), 330, dispatch_warps=2, store_offload=True
+                _N32, (1, 1, 1), 312, dispatch_warps=4, store_offload=True,
+                fc2_row_store=True, warpgroup_reg_budget=_REG200,
             ),
-            192: _hopper_mega_moe_tactic((256, 64, 256), (2, 1, 1), 312, folded=True),
+            256: _hopper_mega_moe_tactic(
+                _N32, (1, 1, 1), 330, stages=2, dispatch_warps=2, store_offload=True,
+                compact_pull_buffer=True, fc2_row_store=True, warpgroup_reg_budget=_REG184,
+            ),
+            512: _hopper_mega_moe_tactic(_N64, (2, 1, 1), 312, dispatch_warps=2),
+            1024: _hopper_mega_moe_tactic(
+                _N64, (1, 2, 1), 528, dispatch_warps=1,
+                tail_split_pairs=True, compact_pull_buffer=True,
+            ),
+            2048: _hopper_mega_moe_tactic(_N64, (2, 1, 1), 512, dispatch_warps=1),
+            4096: _hopper_mega_moe_tactic(
+                _N64, (1, 2, 1), 528, dispatch_warps=1,
+                tail_split_pairs=True, compact_pull_buffer=True,
+            ),
+            8192: _hopper_mega_moe_tactic(
+                _N80, (1, 2, 1), 528, dispatch_warps=1,
+                tail_split_pairs=True, compact_pull_buffer=True,
+            ),
+            16384: _hopper_mega_moe_tactic(
+                _N80, (1, 2, 1), 468, folded=True,
+                tail_split_pairs=True, compact_pull_buffer=True,
+            ),
+            32768: _hopper_mega_moe_tactic(
+                _N80, (1, 2, 1), 468, folded=True,
+                tail_split_pairs=True, compact_pull_buffer=True,
+            ),
         },
     }
 
@@ -2027,6 +2127,28 @@ if platform.is_nvidia:
         scale_k = os.environ.get("TOKENSPEED_HOPPER_MEGA_MOE_FC2_ACT_SCALE_K", "")
         if scale_k.strip():
             topology["fc2_act_scale_k"] = int(scale_k)
+        if plan.get("own_ep_group") is not None:
+            # A stack on an expert group of its own (the engine sets the key
+            # for a DSpark draft under TOKENSPEED_DSPARK_NODE_LOCAL_MOE): say
+            # which FlashInfer path it takes, once per layer and rank.
+            import sys as _sys
+
+            print(
+                "HOPPER_MEGA_MOE_OWN_GROUP layer=%s ep_rank=%d ep_size=%d "
+                "ranks_per_node=%d group=%s experts=%d top_k=%d path=%s"
+                % (
+                    getattr(w, "layer_index", None),
+                    w.ep_rank,
+                    w.ep_size,
+                    ranks_per_node,
+                    list(plan["own_ep_group"]),
+                    w.num_experts,
+                    w.top_k,
+                    "nccl_gin" if topology.get("enable_nccl_gin") else "nvshmem",
+                ),
+                file=_sys.stderr,
+                flush=True,
+            )
         layer = MoEEpLayer(
             BootstrapConfig(
                 world_size=w.ep_size,

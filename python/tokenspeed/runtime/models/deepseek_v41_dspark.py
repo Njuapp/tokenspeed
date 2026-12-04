@@ -31,6 +31,8 @@ CPU reference.
 
 from __future__ import annotations
 
+import logging
+import os
 import re
 from copy import copy
 from dataclasses import dataclass, replace
@@ -43,11 +45,15 @@ from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
+from tokenspeed.runtime.distributed.process_group_manager import (
+    process_group_manager as pg_manager,
+)
 from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_PREFILL_QUERY_TILE,
 )
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
+from tokenspeed.runtime.layers.moe.utils import get_moe_backend
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -65,6 +71,88 @@ from tokenspeed.runtime.models.deepseek_v41 import (
 from tokenspeed.runtime.models.deepseek_v41_dspark_heads import DSparkVanillaMarkov
 from tokenspeed.runtime.models.target_capture import TargetCaptureConfigurator
 from tokenspeed.runtime.utils import add_prefix
+
+logger = logging.getLogger(__name__)
+
+# TOKENSPEED_DSPARK_NODE_LOCAL_MOE=1 (default off): where the target's MegaMoE
+# expert group spans several nodes, the draft's routed experts run on one
+# expert group per node instead (the node's ranks, every node holding all of
+# the draft's experts), so the draft's MoE launches stay inside the node.
+# Experimental; every rank of the engine must set it alike.
+DSPARK_NODE_LOCAL_MOE_ENV = "TOKENSPEED_DSPARK_NODE_LOCAL_MOE"
+
+
+def _require_node_local_moe_on_every_rank(mapping) -> None:
+    """Fail the start, instead of hanging in a collective, when some rank of the
+    world did not set DSPARK_NODE_LOCAL_MOE_ENV: the ranks would then disagree
+    on the draft's expert group and on the process groups to create. Runs only
+    under the switch; uses the rendezvous store, not a collective."""
+    from datetime import timedelta
+
+    from torch.distributed import distributed_c10d
+
+    store = distributed_c10d._get_default_store()
+    key = "tokenspeed/dspark_node_local_moe/{}".format
+    store.set(key(mapping.rank), "1")
+    keys = [key(rank) for rank in range(mapping.world_size)]
+    try:
+        store.wait(keys, timedelta(seconds=300))
+    except Exception as exc:
+        try:
+            missing = [r for r in range(mapping.world_size) if not store.check([key(r)])]
+        except Exception:
+            missing = "unknown"
+        raise RuntimeError(
+            f"{DSPARK_NODE_LOCAL_MOE_ENV}=1 on rank {mapping.rank}, but not every "
+            f"rank reported it within 300 s (missing ranks: {missing}): export "
+            "the variable for every rank process on every node, or for none"
+        ) from exc
+
+
+def _draft_mapping(mapping):
+    """The mapping the draft stack is built with.
+
+    ``mapping`` itself unless DSPARK_NODE_LOCAL_MOE_ENV is "1" and the MoE
+    layout is a MegaMoE expert group over several whole nodes; then a copy
+    whose MoE expert group is this rank's node (``Mapping.with_node_local_moe``).
+    The copy reaches the draft's MoE layers, their communication manager and
+    the checkpoint loader, so each rank loads ``n_routed_experts /
+    nprocs_per_node`` of the draft's experts. The target keeps ``mapping``.
+    """
+    if os.environ.get(DSPARK_NODE_LOCAL_MOE_ENV, "0") != "1":
+        return mapping
+    moe = mapping.moe
+    per_node = mapping.nprocs_per_node
+    if (
+        not get_moe_backend().is_mega_moe()
+        or not current_platform().is_hopper
+        or mapping.pp_size != 1
+        or mapping.mqcp_size != 1
+        or moe.tp_size != 1
+        or moe.ep_size <= per_node
+        or moe.ep_size % per_node
+    ):
+        # One node (EP8), or a layout this switch does not cover: as unset.
+        logger.info(
+            f"{DSPARK_NODE_LOCAL_MOE_ENV}=1 has no effect here: it needs "
+            "--moe-backend mega_moe and an expert group over several whole "
+            f"nodes (MoE tp={moe.tp_size}, ep={moe.ep_size}, {per_node} ranks "
+            "per node)"
+        )
+        return mapping
+    _require_node_local_moe_on_every_rank(mapping)
+    local = mapping.with_node_local_moe()
+    # Every rank of the world builds the draft at the same point of its start,
+    # so the node groups are created in the same order everywhere, as
+    # init_process_group requires.
+    pg_manager.init_process_group(local.moe.ep_group)
+    logger.info(
+        f"{DSPARK_NODE_LOCAL_MOE_ENV}=1: the draft's MoE runs on node "
+        f"{mapping.node_rank}'s ranks {tuple(local.moe.ep_group)} as EP rank "
+        f"{local.moe.ep_rank} of {local.moe.ep_size}; the target keeps EP rank "
+        f"{moe.ep_rank} of {moe.ep_size}"
+    )
+    return local
 
 
 def _quantized_kv(x: torch.Tensor) -> torch.Tensor:
@@ -510,7 +598,7 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
     def __init__(self, config, mapping, quant_config):
         super().__init__(
             config=config,
-            mapping=mapping,
+            mapping=_draft_mapping(mapping),
             quant_config=quant_config,
             is_multimodal_active=False,
             mm_attention_backend=None,

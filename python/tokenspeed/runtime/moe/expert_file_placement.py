@@ -539,6 +539,7 @@ class ExpertLoadProfile:
         ep_rank: int,
         ep_size: int,
         own_rows: bool = True,
+        node_local: bool = False,
     ) -> LayerLoadCounter:
         """Register one MoE layer and return its counter.
 
@@ -550,6 +551,11 @@ class ExpertLoadProfile:
             ep_size: Size of the EP group.
             own_rows: Whether the layer's input holds this rank's own rows
                 only (live requests first), as the filler-row rule needs.
+            node_local: The layer belongs to a stack on an EP group of its
+                own (a draft on its node's ranks under
+                TOKENSPEED_DSPARK_NODE_LOCAL_MOE). Its EP rank and size are
+                recorded with its group; the profile's own, which name the
+                file, stay those of the process's other layers.
 
         Raises:
             ValueError: The layer's input is gathered from several ranks, or
@@ -561,7 +567,10 @@ class ExpertLoadProfile:
                 "rows of its EP group, not this rank's own; the profile is "
                 "recorded with an MoE backend that owns the EP exchange"
             )
-        if self.ep_rank is None:
+        if node_local:
+            # Kept with the layer's group below, not as the process's.
+            pass
+        elif self.ep_rank is None:
             self.ep_rank, self.ep_size = ep_rank, ep_size
         elif (self.ep_rank, self.ep_size) != (ep_rank, ep_size):
             raise ValueError(
@@ -572,6 +581,17 @@ class ExpertLoadProfile:
         # but not their expert count.
         group = f"e{num_experts}k{top_k}"
         self.groups.setdefault(group, {"num_experts": num_experts, "top_k": top_k})
+        if node_local:
+            # Written with the group in the snapshot.
+            own = {"ep_rank": ep_rank, "ep_size": ep_size}
+            info = self.groups[group]
+            if any(info.get(key, value) != value for key, value in own.items()):
+                raise ValueError(
+                    f"{LOAD_PROFILE_ENV}: group {group} holds EP ranks "
+                    f"{(info.get('ep_rank'), info.get('ep_size'))} and "
+                    f"{(ep_rank, ep_size)}"
+                )
+            info.update(own)
         counter = LayerLoadCounter(self, group, layer_index, num_experts, top_k)
         self.counters.append(counter)
         return counter
