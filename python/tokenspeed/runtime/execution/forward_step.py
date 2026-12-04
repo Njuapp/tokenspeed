@@ -53,6 +53,11 @@ from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     compute_max_logical_pages_for_capture,
 )
+from tokenspeed.runtime.moe.expert_file_placement import (
+    dummy_forwards,
+    expert_load_profile,
+    with_dummy_forwards,
+)
 from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask
 from tokenspeed.runtime.moe.expert_location import (
     get_global_expert_location_metadata,
@@ -442,6 +447,9 @@ class ForwardStepRunner:
         self._expert_load_rows: ExpertLoadRowMask | None = (
             placement.load_rows if placement is not None else None
         )
+        # The route profile of TOKENSPEED_MOE_LOAD_PROFILE (None when unset)
+        # leaves filler rows out the same way.
+        self._expert_load_profile = expert_load_profile()
         # The capture side stream. Created here, not in capture(): the
         # prefill graph shares it (PrefillGraph._capture_bucket reads
         # decode_wrapper.stream), and a backend may declare
@@ -736,7 +744,8 @@ class ForwardStepRunner:
 
         # Warm the same primary stream used by capture. Capture-only auxiliary
         # branches use this graph phase to warm their own streams serially.
-        with self.device_module.stream(self.stream):
+        # The warm-ups feed dummy rows, which the route profile leaves out.
+        with self.device_module.stream(self.stream), dummy_forwards():
             for _ in range(4):
                 self.device_module.synchronize()
                 dist.barrier()
@@ -822,6 +831,8 @@ class ForwardStepRunner:
 
         return graph, out
 
+    # Dummy rows: the route profile leaves them out.
+    @with_dummy_forwards
     def warmup_decode_path(
         self,
         batch_sizes: tuple[int, ...],
@@ -1296,6 +1307,10 @@ class ForwardStepRunner:
                         else [ctx.input_num_tokens] * self.world_size
                     ),
                 )
+            if self._expert_load_profile is not None:
+                # This rank's own rows: bs live requests in a graph of
+                # padded_bs (none on an idle rank).
+                self._expert_load_profile.mark_padded(bs, padded_bs)
             with (
                 torch.inference_mode() if self.device == "npu" else nullcontext()
             ), nvtx_range("graph_replay", color="red"):
@@ -1305,6 +1320,8 @@ class ForwardStepRunner:
                     graph.replay()
             if self._expert_load_rows is not None:
                 self._expert_load_rows.clear()
+            if self._expert_load_profile is not None:
+                self._expert_load_profile.clear_padded()
 
             result = live_graph_outputs(
                 self.output_buffers[graph_key], bs, self.max_tokens_per_req

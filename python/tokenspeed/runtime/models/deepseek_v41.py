@@ -187,6 +187,12 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
 )
 from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE
 from tokenspeed.runtime.models.deepseek_v41_vision import DeepseekV41Vision
+from tokenspeed.runtime.moe.expert_file_placement import (
+    EXPERT_PLACEMENT_ENV,
+    FileExpertPlacement,
+    expert_placement_path,
+    load_expert_placement,
+)
 from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
 from tokenspeed.runtime.multimodal.embedder import (
     EncoderSpec,
@@ -3105,6 +3111,10 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
 
     model_cls = DeepseekV41Model
     logits_processor_cls = _DeepseekV41LogitsProcessor
+    # Whether TOKENSPEED_MOE_EXPERT_PLACEMENT applies to this model's routed
+    # experts. The DSpark draft, built from this class, keeps contiguous
+    # ownership.
+    expert_placement_supported = True
 
     def __init__(
         self,
@@ -3123,6 +3133,10 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         )
         self.is_multimodal_active = is_multimodal_active
         self._checkpoint_dir: str | None = None
+        # The placement file of the routed experts, read once; None for
+        # contiguous ownership.
+        self._expert_placement: FileExpertPlacement | None = None
+        self._expert_placement_resolved = False
         self.vision = None
         self.vision_embedder = None
         self.image_encoder = None
@@ -3276,6 +3290,133 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             ".ffn.gate.e_score_correction_bias", ".ffn.gate.bias"
         )
 
+    def _resolve_expert_placement(self) -> FileExpertPlacement | None:
+        """Read TOKENSPEED_MOE_EXPERT_PLACEMENT once and route every layer by it.
+
+        Returns:
+            The validated placement, or None when the variable is unset or the
+            model does not take one. Every caller of one model sees the same
+            answer, so the checkpoint targets, the rank's expert filter, the
+            loader's slots and the routing map agree.
+        """
+        path = expert_placement_path()
+        if path is None:
+            # Unset: contiguous ownership, and nothing of this model is read.
+            return None
+        if self._expert_placement_resolved:
+            return self._expert_placement
+        if self.model is None:
+            self._expert_placement_resolved = True
+            return None
+        config = self.model.config
+        if not self.expert_placement_supported:
+            # The MoE layers size their slots from the file when its expert
+            # count is theirs; a model that takes no placement must not have
+            # been resized by a file meant for another one.
+            if any(
+                layer.ffn.num_expert_slots != config.n_routed_experts
+                for layer in self.model.layers
+            ):
+                raise ValueError(
+                    f"{EXPERT_PLACEMENT_ENV}: the file replicates experts of a "
+                    f"{config.n_routed_experts}-expert model, but "
+                    f"{type(self).__name__} with as many experts takes no placement"
+                )
+            logger.info(
+                f"{EXPERT_PLACEMENT_ENV}: {type(self).__name__} keeps contiguous "
+                "expert ownership"
+            )
+            self._expert_placement_resolved = True
+            return None
+        placement = load_expert_placement(
+            path,
+            num_layers=config.num_hidden_layers,
+            num_experts=config.n_routed_experts,
+            ep_size=self.mapping.moe.ep_size,
+        )
+        for layer_id, layer in enumerate(self.model.layers):
+            # Refuses a kernel that maps no expert ids, before any weight is
+            # loaded.
+            layer.ffn.set_expert_placement(
+                placement.id_map(
+                    layer_id, self.mapping.moe.ep_rank, layer.ffn.gate.weight.device
+                ),
+                placement.digest,
+            )
+            # A file with replicas needs the slots the layer was built with.
+            if layer.ffn.num_expert_slots != placement.num_physical_experts:
+                raise ValueError(
+                    f"{EXPERT_PLACEMENT_ENV}: layer {layer_id} was built with "
+                    f"{layer.ffn.num_expert_slots} expert slots, the placement "
+                    f"has {placement.num_physical_experts}"
+                )
+        # Resolved only now: a refused file is refused again on a retry
+        # instead of leaving the experts contiguous.
+        self._expert_placement = placement
+        self._expert_placement_resolved = True
+        logger.info(
+            f"{EXPERT_PLACEMENT_ENV}: EP rank {self.mapping.moe.ep_rank} of "
+            f"{self.mapping.moe.ep_size} places {config.n_routed_experts} experts "
+            f"into {placement.num_physical_experts} slots in "
+            f"{config.num_hidden_layers} layers from {path} "
+            f"(sha256 {placement.sha256[:16]})"
+        )
+        return placement
+
+    def _check_expert_placement_agreement(self) -> None:
+        """Compare the placement file across the EP ranks.
+
+        Call before anything refuses this rank's own file. A rank that
+        stopped over its file alone would leave its peers waiting for it in
+        their next collective, with no word about the file; after the
+        comparison every rank holds the same bytes and refuses them alike.
+        """
+        for module in self.modules():
+            if isinstance(module, DeepseekV4MoE):
+                module.check_ep_group_agreement()
+
+    def _require_expert_placement_applied(self) -> None:
+        """Refuse to serve with a placement file the weight loading never saw.
+
+        ``_load_text_weights`` places the experts. A loader that fills the
+        parameters another way would leave them contiguous while the
+        environment asks for a placement. Call only when it does.
+        """
+        if (
+            self.model is not None
+            and self.expert_placement_supported
+            and not self._expert_placement_resolved
+        ):
+            raise RuntimeError(
+                f"{EXPERT_PLACEMENT_ENV} is set, but this model's weights were "
+                "not loaded through load_weights, the only loader that places "
+                "experts"
+            )
+
+    def _local_expert_ids(self, layer_id: int | None) -> list[int]:
+        """The logical experts this EP rank holds in ``layer_id``, in slot order.
+
+        Contiguous ownership is the same in every layer, so ``layer_id`` may be
+        None then; a placement needs the layer.
+        """
+        placement = self._resolve_expert_placement()
+        if placement is not None:
+            if layer_id is None:
+                raise ValueError(
+                    "An expert placement assigns experts per layer, but the "
+                    "parameter name carries no layer index"
+                )
+            return placement.local_slot_logical_experts(
+                layer_id, self.mapping.moe.ep_rank
+            )
+        count = self.model.config.n_routed_experts // self.mapping.moe.ep_size
+        return list(
+            range(
+                self.mapping.moe.ep_rank * count,
+                (self.mapping.moe.ep_rank + 1) * count,
+            )
+        )
+
     def _checkpoint_targets(self) -> dict[str, tuple[str, int | None]]:
         """Map each required local checkpoint constituent, not just fused parameters.
 
@@ -3297,11 +3438,9 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     "weight_scale",
                 ):
                     raise ValueError(f"Unsupported V4.1 expert parameter: {name}")
-                count = self.model.config.n_routed_experts // self.mapping.moe.ep_size
-                for expert in range(
-                    self.mapping.moe.ep_rank * count,
-                    (self.mapping.moe.ep_rank + 1) * count,
-                ):
+                layer_match = re.search(r"(?:^|\.)layers\.(\d+)\.ffn$", prefix)
+                layer_id = None if layer_match is None else int(layer_match[1])
+                for expert in self._local_expert_ids(layer_id):
                     for shard in ("w1", "w3") if projection == "w13" else ("w2",):
                         field = "scale" if suffix == "weight_scale" else "weight"
                         targets[f"{prefix}.experts.{expert}.{shard}.{field}"] = (
@@ -3434,9 +3573,12 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             raise TypeError(
                 f"Unsupported V4.1 load_weights arguments: {sorted(kwargs)}"
             )
+        # First: below, a rank may refuse its own placement file.
+        self._check_expert_placement_agreement()
         params = dict(self.named_parameters())
         targets = self._checkpoint_targets()
         config = self.model.config
+        placement = self._resolve_expert_placement()
         moe_loader = build_moe_checkpoint_loader(
             params_dict=params,
             expert_schema=ExpertCheckpointSchema(
@@ -3447,14 +3589,27 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                 extra_names={},
             ),
             fused_schema=None,
-            num_experts=config.n_routed_experts,
+            # With a placement the loader takes the slot count, which exceeds
+            # the routed experts when the file replicates some.
+            num_experts=(
+                config.n_routed_experts
+                if placement is None
+                else placement.num_physical_experts
+            ),
             ep_rank=self.mapping.moe.ep_rank,
             ep_size=self.mapping.moe.ep_size,
             fused_gate_up_as_w13=False,
             include_bias=False,
             fused_load_style="per_expert",
             transpose_local_tensor_non_bias=False,
+            # None keeps contiguous ownership; a placement file fills each
+            # layer's local slots with the experts it assigns to this rank.
+            expert_placement=placement,
         )
+        local_experts = [
+            frozenset(self._local_expert_ids(layer_id))
+            for layer_id in range(config.num_hidden_layers)
+        ]
         seen, loaded = set(), set()
         skipped = Counter()
         pending = {}
@@ -3496,8 +3651,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     raise TypeError(
                         f"{raw_name}: expected packed FP4/E8M0, got {tensor.dtype}"
                     )
-                local_count = config.n_routed_experts // self.mapping.moe.ep_size
-                if expert_id // local_count != self.mapping.moe.ep_rank:
+                if expert_id not in local_experts[layer_id]:
                     skipped["remote_expert"] += 1
                     continue
                 if name not in targets:
@@ -3654,6 +3808,15 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         # Every loader calls this once the loaded state is final. The sharded
         # state loader post-processes modules before copying the saved state
         # in, so scales prepared during post-processing are stale there.
+        # Compared here for a loader that did not go through load_weights.
+        # Spelled out, not self._check_expert_placement_agreement(): other
+        # model classes borrow this hook unbound.
+        for module in self.modules():
+            if isinstance(module, DeepseekV4MoE):
+                module.check_ep_group_agreement()
+        if expert_placement_path() is not None:
+            # Before any weight is processed for a kernel.
+            self._require_expert_placement_applied()
         self.post_load_weights()
         warmed = set()
         for module in self.modules():

@@ -29,6 +29,7 @@ import sys
 from pathlib import Path
 from test.runtime.test_deepseek_v41_engram import _mapping
 from test.runtime.test_deepseek_v41_model import (
+    _HOPPER_MEGA_MOE_APPLY,
     _Backend,
     _checkpoint,
     _config,
@@ -73,6 +74,10 @@ from tokenspeed.runtime.models.deepseek_v41_dspark import (
     _WindowAttention,
     _WindowSelection,
     _write_window_rows,
+)
+from tokenspeed.runtime.moe.expert_file_placement import (
+    EXPERT_PLACEMENT_ENV,
+    PLACEMENT_FORMAT,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.hf_transformers_utils import get_config
@@ -302,6 +307,46 @@ def test_draft_checkpoint_strict_shards(monkeypatch, rank):
         )
     with pytest.raises(ValueError, match="Unexpected"):
         model.load_weights([("mtp.3.norm.weight", torch.ones(config.hidden_size))])
+
+
+def test_draft_keeps_contiguous_experts_under_a_placement_file(monkeypatch, tmp_path):
+    """TOKENSPEED_MOE_EXPERT_PLACEMENT places the target's experts. The draft
+    keeps its own contiguous, even when the file fits its shape and kernel."""
+    rank = 1
+    config = _draft_config()
+    _loader_model(monkeypatch, config, rank, "cpu")
+    model = DeepseekV41ForCausalLMDSpark(
+        SimpleNamespace(text_config=config), _mapping(rank, 4, 4), _quant()
+    )
+    for layer in model.model.layers:
+        # What kernel planning reports on Hopper MegaMoE.
+        layer.ffn.experts.plan["apply_kernel_name"] = _HOPPER_MEGA_MOE_APPLY
+    # 4 experts in 3 layers over EP 4, as the draft has them: applied to the
+    # draft, rank 1 would hold expert 2.
+    path = tmp_path / "placement.json"
+    path.write_text(
+        json.dumps(
+            {
+                "format": PLACEMENT_FORMAT,
+                "num_experts": 4,
+                "num_layers": 3,
+                "ep_sizes": [4],
+                "physical_to_logical": [[3, 2, 1, 0]] * 3,
+            }
+        )
+    )
+    monkeypatch.setenv(EXPERT_PLACEMENT_ENV, str(path))
+    weights = _draft_checkpoint(model.model)
+    model.load_weights(weights.items())
+    width = model.model.config.moe_intermediate_size
+    for stage, layer in enumerate(model.model.layers):
+        assert "expert_id_map" not in layer.ffn.experts.plan
+        torch.testing.assert_close(
+            layer.ffn.experts.w2_weight[0][:, : width // 2],
+            weights[f"mtp.{stage}.ffn.experts.{rank}.w2.weight"].view(torch.uint8),
+            rtol=0,
+            atol=0,
+        )
 
 
 def _paged_slots(positions, rows_per_page):

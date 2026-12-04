@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 import torch
 
@@ -31,6 +33,10 @@ from tokenspeed.runtime.layers.moe.loader import (
     build_moe_checkpoint_loader,
 )
 from tokenspeed.runtime.layers.moe.schema import ExpertCheckpointSchema
+from tokenspeed.runtime.moe.expert_file_placement import (
+    PLACEMENT_FORMAT,
+    load_expert_placement,
+)
 from tokenspeed.runtime.moe.expert_location import ExpertLocationMetadata
 
 _SCHEMA = ExpertCheckpointSchema(
@@ -139,6 +145,49 @@ def test_fused_checkpoint_tensors_gather_each_slots_expert():
     assert layers[1].writes == [("w2", 0), ("w2", 1), ("w2", 2)]
     # Slots of rank 1 in layer 1 hold experts 0, 1, 1.
     assert layers[1].w2_weight[:, 0, 0].tolist() == [0.0, 1.0, 1.0]
+
+
+def test_a_placement_file_fills_the_slot_its_id_map_routes_to(tmp_path):
+    # 8 experts over EP 4: rank r owns slots 2r and 2r + 1 of each layer.
+    rows = [[5, 0, 7, 2, 1, 6, 3, 4], [3, 2, 1, 0, 7, 6, 5, 4]]
+    path = tmp_path / "placement.json"
+    path.write_text(
+        json.dumps(
+            {
+                "format": PLACEMENT_FORMAT,
+                "num_experts": 8,
+                "num_layers": 2,
+                "ep_sizes": [4],
+                "physical_to_logical": rows,
+            }
+        )
+    )
+    placement = load_expert_placement(str(path), num_layers=2, num_experts=8, ep_size=4)
+    for rank in range(4):
+        layers = {0: _Slots(2), 1: _Slots(2)}
+        loader = build_moe_checkpoint_loader(
+            params_dict=_params(layers),
+            expert_schema=_SCHEMA,
+            num_experts=8,
+            ep_rank=rank,
+            ep_size=4,
+            expert_placement=placement,
+        )
+        for layer_id, module in layers.items():
+            id_map = placement.id_map(layer_id, rank, torch.device("cpu")).tolist()
+            for expert, slot in enumerate(id_map):
+                name = f"model.layers.{layer_id}.mlp.experts.{expert}.down_proj.weight"
+                # A fused kernel finds a route's owner as slot // slots per rank.
+                if slot // 2 != rank:
+                    assert not loader.matches(name)
+                    continue
+                # Expert e's tensor is all e + 1; an unfilled slot stays zero.
+                loader.load(name, torch.full((4, 4), expert + 1.0))
+                assert module.w2_weight[slot % 2, 0, 0].item() == expert + 1
+            # Both local slots hold the experts the file names for them.
+            assert module.w2_weight[:, 0, 0].tolist() == [
+                expert + 1 for expert in rows[layer_id][2 * rank : 2 * rank + 2]
+            ]
 
 
 def test_placement_plan_for_896_slots_over_128_ranks_has_7_slots_per_rank():

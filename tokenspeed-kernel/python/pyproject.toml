@@ -9,6 +9,8 @@ dynamic = ["version", "dependencies"]
 
 [project.optional-dependencies]
 hopper-mega-moe-cu13 = ["nvshmem4py-cu13==0.3.1"]
+# Hopper MegaMoE across nodes (NCCL GIN); NCCL has to match nccl4py exactly.
+hopper-mega-moe-internode = ["nccl4py==0.6.0", "llvmlite"]
 
 [tool.setuptools]
 license-files = ["LICENSE", "THIRDPARTYNOTICES"]

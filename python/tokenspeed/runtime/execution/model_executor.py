@@ -127,6 +127,7 @@ from tokenspeed.runtime.layers.paged_attention import (
     bind_cache_groups,
     check_block_drafter_storage,
 )
+from tokenspeed.runtime.moe.expert_file_placement import dummy_forwards
 from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 from tokenspeed.runtime.sampling.diagnostics import sample_with_diagnostics
 from tokenspeed.runtime.sampling.dp_sampling_config import (
@@ -1268,6 +1269,8 @@ class ModelExecutor:
                 torch.no_grad(),
                 kernel_warmup(enabled=True),
                 autotune(tune_mode=tune_mode, tuning_buckets=None, round_up=None),
+                # Dummy rows: the route profile leaves them out.
+                dummy_forwards(),
             ):
                 # Dummy forwards must not borrow live Engram history or masks.
                 ib.fill_dummy_decode_buffers(

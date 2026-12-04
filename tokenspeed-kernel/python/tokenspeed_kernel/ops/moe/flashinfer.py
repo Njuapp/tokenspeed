@@ -23,6 +23,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
+import os
 import warnings
 from typing import TYPE_CHECKING
 
@@ -1863,6 +1864,131 @@ if platform.is_nvidia:
         layer: MoEEpMegaLayer
         workspaces: dict[int, MoEEpMegaWorkspace]
 
+    def _hopper_mega_moe_tactic(
+        tile: tuple[int, int, int],
+        cluster: tuple[int, int, int],
+        group_hint: int,
+        *,
+        stages: int = 1,
+        load_balance: str = "atomic_counter",
+        dispatch_warps: int = 4,
+        store_offload: bool = False,
+        folded: bool = False,
+    ) -> dict:
+        """One complete FlashInfer MXFP4 fused tactic (``knobs=`` of a workspace).
+
+        ``folded`` is FlashInfer's large-tile layout: one dispatch warp, folded
+        producer warps and early FC1 publication.
+        """
+        return {
+            "mma_tiler_mnk": tile,
+            "cluster_shape_mnk": cluster,
+            "group_hint": group_hint,
+            "num_sched_stages": stages,
+            "pingpong": False,
+            "swap_ab": True,
+            "fp8_accum_mode": "1xacc",
+            "load_balance_mode": load_balance,
+            "token_back_mode": "epi_warps",
+            "in_kernel_fc2_reduce": False,
+            "combine_format": "bf16",
+            "grouped_token_back": False,
+            "dedup_dispatch": False,
+            "active_dispatch_warps": 1 if folded else dispatch_warps,
+            "fc1_store_offload": False if folded else store_offload,
+            "fc1_early_done_publish": folded,
+            "fold_producer_warps": folded,
+        }
+
+    # Tactics measured on a 78-SM Hopper (H20) for DeepSeek-V4.1-Flash's routed
+    # experts (hidden 5120, intermediate 2304, 384 experts, top-6), keyed by
+    # (SM count, EP size, EP ranks per node) and then by the workspace's row
+    # capacity. Each entry was kept only where it beat FlashInfer's own choice
+    # on balanced and on power-law routes and did not lose on uniform ones; a
+    # capacity, device or shape that is not listed keeps FlashInfer's heuristic.
+    #
+    # The token tile follows the rows an expert sees (N16 up to about 16 rows,
+    # N32 up to 32, folded N64 above). At EP16 an expert sees twice the rows of
+    # the same capacity at EP8, so the tile grows one capacity earlier.
+    _HOPPER_MEGA_MOE_TACTIC_SHAPE = (5120, 2304, 384, 6)
+    _N16 = (256, 16, 256)
+    _N32 = (256, 32, 128)
+    _HOPPER_MEGA_MOE_TACTICS: dict[tuple[int, int, int], dict[int, dict]] = {
+        # EP8 on one node (48 experts per GPU). FlashInfer's defaults are within
+        # 3% of the best everywhere; these three were better on every route.
+        (78, 8, 8): {
+            32: _hopper_mega_moe_tactic(_N16, (2, 1, 1), 512, stages=2),
+            64: _hopper_mega_moe_tactic(_N16, (2, 1, 1), 156, store_offload=True),
+            192: _hopper_mega_moe_tactic((256, 32, 256), (2, 1, 1), 156, folded=True),
+        },
+        # EP16 on two nodes of eight (24 experts per GPU).
+        (78, 16, 8): {
+            8: _hopper_mega_moe_tactic(
+                _N16, (2, 1, 1), 396, stages=2, load_balance="static"
+            ),
+            16: _hopper_mega_moe_tactic(_N16, (2, 1, 1), 468),
+            32: _hopper_mega_moe_tactic(_N16, (2, 1, 1), 468),
+            64: _hopper_mega_moe_tactic(_N16, (2, 1, 1), 468),
+            96: _hopper_mega_moe_tactic(
+                _N32, (1, 1, 1), 330, dispatch_warps=2, store_offload=True
+            ),
+            128: _hopper_mega_moe_tactic(
+                _N32, (1, 1, 1), 330, dispatch_warps=2, store_offload=True
+            ),
+            192: _hopper_mega_moe_tactic((256, 64, 256), (2, 1, 1), 312, folded=True),
+        },
+    }
+
+    def _hopper_mega_moe_knobs(
+        w: torch.nn.Module, ranks_per_node: int, capacity: int, routed_experts: int
+    ) -> dict | None:
+        # TOKENSPEED_HOPPER_MEGA_MOE_TUNED_TACTICS=0 keeps FlashInfer's own
+        # selection (for A/B runs).
+        if os.environ.get("TOKENSPEED_HOPPER_MEGA_MOE_TUNED_TACTICS", "1") == "0":
+            return None
+        # Keyed by the routed experts: a placement with replicas adds a few
+        # slots per rank (w.num_experts counts slots), which the measurements
+        # did not have; the tactics are kept for them.
+        shape = (w.hidden_size, w.intermediate_size, routed_experts, w.top_k)
+        if shape != _HOPPER_MEGA_MOE_TACTIC_SHAPE:
+            return None
+        sm_count = torch.cuda.get_device_properties(
+            w.w13_weight.device
+        ).multi_processor_count
+        table = _HOPPER_MEGA_MOE_TACTICS.get((sm_count, w.ep_size, ranks_per_node))
+        return None if table is None else table.get(capacity)
+
+    def _hopper_mega_moe_capacities(limit: int) -> list[int]:
+        # Row capacities a layer builds a workspace for: by default the powers
+        # of two below the limit, and the limit. A launch takes the smallest
+        # workspace that holds its row bound, and FlashInfer's tactic and the
+        # tuned table above are chosen by that capacity.
+        #
+        # TOKENSPEED_HOPPER_MEGA_MOE_CAPACITIES replaces the powers of two with
+        # a comma-separated list (the limit stays), e.g. "8,16,32,64,128,192"
+        # for 1 to 32 requests of six verify rows. Two reasons to set it:
+        # - an engine whose limit also covers a prefill chunk would run 192
+        #   rows in a 256-row workspace, which has no tuned entry;
+        # - across nodes every workspace keeps its own NCCL communicator, whose
+        #   progress thread polls one CPU core for as long as the engine lives.
+        #   The default ladder for a 2048-row limit is 12 workspaces per model,
+        #   target and draft: 24 polling threads per rank, more cores than a
+        #   rank has, and the cross-node launches slow down.
+        raw = os.environ.get("TOKENSPEED_HOPPER_MEGA_MOE_CAPACITIES", "")
+        if not raw.strip():
+            return [1 << i for i in range((limit - 1).bit_length())] + [limit]
+        sizes = {limit}
+        for item in raw.split(","):
+            if item.strip():
+                rows = int(item)
+                if not 0 < rows <= limit:
+                    raise ValueError(
+                        f"TOKENSPEED_HOPPER_MEGA_MOE_CAPACITIES: {rows} rows is "
+                        f"outside the MegaMoE row limit {limit}"
+                    )
+                sizes.add(rows)
+        return sorted(sizes)
+
     def flashinfer_hopper_mega_moe_weights(plan: dict, w: torch.nn.Module) -> None:
         from flashinfer.moe_ep import (
             BootstrapConfig,
@@ -1880,6 +2006,27 @@ if platform.is_nvidia:
             raise ValueError(
                 "Hopper MegaMoE requires the expert-parallel process group"
             )
+        # One NVLink node: NVSHMEM. An EP group that spans nodes takes
+        # FlashInfer's internode path instead (NCCL GIN: tokens cross RDMA once
+        # per remote node through the same-index GPU there), which needs
+        # nccl4py and no NVSHMEM.
+        ranks_per_node = plan.get("ep_ranks_per_node") or w.ep_size
+        if w.ep_size % ranks_per_node:
+            raise ValueError(
+                f"Hopper MegaMoE: {ranks_per_node} EP ranks per node do not "
+                f"divide the EP size {w.ep_size}"
+            )
+        topology = {}
+        if ranks_per_node < w.ep_size:
+            topology = {"ranks_per_node": ranks_per_node, "enable_nccl_gin": True}
+        # FC1-output channels per FC2-activation scale of the fused kernel (64
+        # or 128). It changes the outputs slightly. Unset keeps FlashInfer's
+        # default, which newer FlashInfer picks by expert count and top-k (128
+        # for 384 experts with top-6, 64 otherwise, e.g. for a draft model or a
+        # placement with replica slots); set it to pin one value for all.
+        scale_k = os.environ.get("TOKENSPEED_HOPPER_MEGA_MOE_FC2_ACT_SCALE_K", "")
+        if scale_k.strip():
+            topology["fc2_act_scale_k"] = int(scale_k)
         layer = MoEEpLayer(
             BootstrapConfig(
                 world_size=w.ep_size,
@@ -1903,18 +2050,31 @@ if platform.is_nvidia:
                     intermediate_size=w.intermediate_size,
                     top_k=w.top_k,
                     gate_up_clamp=_swiglu_limit(w),
+                    **topology,
                 ),
                 quantize_input=True,
                 preprocess_weights=True,
             ),
         )
-        # NVSHMEM allocation is collective. Reserve the buckets before any
+        # Workspace allocation is collective (NVSHMEM, or one NCCL arena per
+        # distinct workspace across nodes). Reserve the buckets before any
         # rank can enter a forward with outstanding device-side collectives.
         limit = plan["persistent_max_num_tokens_per_gpu"]
-        capacities = [1 << i for i in range((limit - 1).bit_length())] + [limit]
+        capacities = _hopper_mega_moe_capacities(limit)
+        expert_id_map = plan.get("expert_id_map")
+        routed_experts = (
+            w.num_experts if expert_id_map is None else expert_id_map.numel()
+        )
+        workspaces = {}
         # Idle ranks can stage rows outside inference mode.
         with torch.inference_mode(False):
-            workspaces = {n: layer.create_workspace(n) for n in capacities}
+            for n in capacities:
+                knobs = _hopper_mega_moe_knobs(w, ranks_per_node, n, routed_experts)
+                workspaces[n] = (
+                    layer.create_workspace(n)
+                    if knobs is None
+                    else layer.create_workspace(n, knobs=knobs)
+                )
         w._moe_backend_state = _HopperMegaMoEState(layer, workspaces)
         # FlashInfer now owns the transformed weights. Release the checkpoint copy.
         w.w13_weight = w.w2_weight = None
@@ -1961,11 +2121,28 @@ if platform.is_nvidia:
             raise ValueError(
                 f"Hopper MegaMoE batch exceeds its token bound ({bound}, {limit})"
             )
-        capacity = min(limit, 1 << (max(1, bound) - 1).bit_length())
         state = w._moe_backend_state
+        # The smallest workspace that holds the bound (the limit always does).
+        capacity = min(n for n in state.workspaces if n >= bound)
+        ids = topk_ids.to(torch.int64)
+        # plan["expert_id_map"] ([num_experts] integers, logical expert id ->
+        # slot) is set when the experts were loaded permuted over the EP
+        # ranks. FlashInfer finds a route's owner as id // experts per rank,
+        # so it must receive slots. One gather from a persistent tensor; a
+        # CUDA graph replays it on the live ids.
+        expert_id_map = plan.get("expert_id_map")
+        if expert_id_map is not None:
+            # One entry per logical expert; the layer holds at least as many
+            # slots (more when the placement replicates experts).
+            if expert_id_map.dim() != 1 or expert_id_map.numel() > w.num_experts:
+                raise ValueError(
+                    f"expert_id_map has shape {tuple(expert_id_map.shape)}, the "
+                    f"layer holds {w.num_experts} expert slots"
+                )
+            ids = expert_id_map.to(torch.int64)[ids]
         tensors = MoEEpTensors(
             hidden_states=x,
-            topk_ids=topk_ids.to(torch.int64),
+            topk_ids=ids,
             topk_weights=topk_weights.float(),
         )
         return state.layer(tensors, workspace=state.workspaces[capacity])

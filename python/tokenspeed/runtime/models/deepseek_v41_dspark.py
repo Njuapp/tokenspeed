@@ -498,6 +498,9 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
     # Match the target-only blacklist: proposals stay unmasked; target verify
     # still rejects them through the target's masked distribution.
     logits_processor_cls = LogitsProcessor
+    # A placement file describes the target's routed experts; the draft's own
+    # experts stay contiguous.
+    expert_placement_supported = False
 
     def configure_target(self, target_model, target_config) -> None:
         """Install the checkpoint's target taps before draft execution exists."""

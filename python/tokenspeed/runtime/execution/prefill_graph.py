@@ -95,6 +95,11 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     STATE_TABLE_SLOTS,
 )
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
+from tokenspeed.runtime.moe.expert_file_placement import (
+    LOAD_PROFILE_ENV,
+    expert_load_profile,
+    with_dummy_forwards,
+)
 from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask
 from tokenspeed.runtime.moe.expert_location import (
     get_global_expert_location_metadata,
@@ -530,6 +535,8 @@ class PrefillGraph:
     # Graph capture
     # ------------------------------------------------------------------
 
+    # Warm-ups and test replays feed dummy rows: the route profile leaves them out.
+    @with_dummy_forwards
     def capture(
         self,
         decode_wrapper: ForwardStepRunner | None = None,
@@ -565,6 +572,12 @@ class PrefillGraph:
         """
         if self.disable:
             return
+        if expert_load_profile() is not None:
+            logger.warning(
+                f"{LOAD_PROFILE_ENV}: prefill graph replays feed filler rows that "
+                "the profile counts as extend rows; record with "
+                "--disable-prefill-graph"
+            )
         weight = self._embed_tokens.weight
         self._input_embeds_buf = torch.zeros(
             max(self.capture_buckets),

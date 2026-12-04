@@ -67,6 +67,26 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import initialize_commu
 logger = logging.getLogger(__name__)
 
 
+
+def _ep_ranks_per_node(mapping) -> int:
+    """EP ranks per node of ``mapping.moe.ep_group`` (the group size when the
+    group stays on one node).
+
+    The fused cross-node kernels address their NVLink peers as one contiguous
+    block of EP ranks per node, so the group must be node-major with the same
+    number of ranks on every node.
+    """
+    group = tuple(mapping.moe.ep_group)
+    nodes = [rank // mapping.nprocs_per_node for rank in group]
+    per_node = len(group) // len(set(nodes))
+    expected = [nodes[0] + i // per_node for i in range(len(group))]
+    if per_node * len(set(nodes)) != len(group) or nodes != expected:
+        raise ValueError(
+            "MegaMoE needs an EP group with the same number of consecutive "
+            f"ranks on every node; got ranks {group} on nodes {nodes}"
+        )
+    return per_node
+
 class MoELayer(torch.nn.Module):
     def __init__(
         self,
@@ -363,6 +383,7 @@ class MoELayer(torch.nn.Module):
             moe_backend = "gluon"
         moe_backend = None if moe_backend == "auto" else moe_backend
         process_group = None
+        ep_ranks_per_node = None
         deepep_mode = None
         deepep_low_latency_max_num_tokens_per_gpu = None
         if self._spec.use_deepep:
@@ -381,6 +402,9 @@ class MoELayer(torch.nn.Module):
         elif moe_backend == "mega_moe":
             mapping = global_server_args_dict["mapping"]
             process_group = pg_manager.get_device_process_group(mapping.moe.ep_group)
+            # A fused kernel reads its node peers over NVLink and has to know
+            # where the EP group crosses a node boundary (Hopper: NCCL GIN).
+            ep_ranks_per_node = _ep_ranks_per_node(mapping)
         # --moe-combine-order: how a token's routed contributions meet across
         # the MoE TP-EP group (docs/design/numerics.md, alignment.trainer).
         # ServerArgs already refused MoE TP > 1 under "slot"; over DeepEP the
@@ -540,6 +564,7 @@ class MoELayer(torch.nn.Module):
         self.plan["cutlass_fused_finalize"] = global_server_args_dict[
             "moe_cutlass_fused_finalize"
         ]
+        self.plan["ep_ranks_per_node"] = ep_ranks_per_node
         if precision_policy == "bf16_route_accum_fp32":
             if self.plan["apply_kernel_name"] != "triton_bf16_precomputed_moe_apply":
                 raise ValueError(

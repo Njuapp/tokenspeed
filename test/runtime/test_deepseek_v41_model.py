@@ -102,6 +102,11 @@ from tokenspeed.runtime.models.deepseek_v41 import (
 from tokenspeed.runtime.models.deepseek_v41_engram import (
     is_engram_embed_checkpoint_name,
 )
+from tokenspeed.runtime.moe.expert_file_placement import (
+    EXPERT_PLACEMENT_ENV,
+    PLACEMENT_FORMAT,
+    expert_placement_identity,
+)
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -3764,6 +3769,206 @@ def test_post_load_can_free_the_loaded_experts(monkeypatch, tmp_path):
     monkeypatch.setattr(DeepseekV41ForCausalLM, "post_load_weights", post_load_weights)
     model.load_weights(rest.items())
     assert released and all(released)
+
+
+_HOPPER_MEGA_MOE_APPLY = "flashinfer_hopper_mxfp4_mega_moe_apply"
+# [layer][slot] -> logical expert for the loader model: EP 4 over 4 experts,
+# one slot per rank, and no expert in the slot contiguous ownership gives it.
+_PLACEMENT_ROWS = [[2, 0, 3, 1], [1, 3, 0, 2], [3, 2, 1, 0]]
+
+
+def _placement_file(monkeypatch, tmp_path, **fields):
+    """Name a placement file for the loader model in the environment."""
+    data = {
+        "format": PLACEMENT_FORMAT,
+        "num_experts": 4,
+        "num_layers": 3,
+        "ep_sizes": [4],
+        "physical_to_logical": _PLACEMENT_ROWS,
+        **fields,
+    }
+    path = tmp_path / "placement.json"
+    path.write_text(json.dumps(data))
+    monkeypatch.setenv(EXPERT_PLACEMENT_ENV, str(path))
+
+
+def _planned_loader_model(monkeypatch, rank, apply_kernel_name, process_group):
+    """The loader model as kernel planning leaves it on a multi-GPU start.
+
+    The apply kernel and the EP process group are hardware here; the model,
+    its MoE layers and its checkpoint loader are the real ones.
+    """
+    platform = replace(
+        current_platform(), vendor="nvidia", arch_version=ArchVersion(9, 0)
+    )
+    monkeypatch.setattr(v41, "current_platform", lambda: platform)
+    with set_default_torch_dtype(torch.bfloat16):
+        model = _loader_model(monkeypatch, _loader_config(), rank, "cpu")
+    for layer in model.model.layers:
+        layer.ffn.experts.plan.update(
+            apply_kernel_name=apply_kernel_name, process_group=process_group
+        )
+    # The EP groups a process has compared outlive a model.
+    monkeypatch.setattr(v4, "_agreed_ep_groups", [])
+    return model
+
+
+def _ep_peers(monkeypatch, *digests):
+    """Stand in for the other ranks of the EP group in ``dist.all_reduce``.
+
+    Each peer sends what ``check_ep_group_agreement`` sends for its placement
+    digest: 0 without a file, -1 for a file it cannot read.
+
+    Returns:
+        The process groups reduced on, one entry per collective.
+    """
+    reduced = []
+
+    def all_reduce(tensor, op, group):
+        assert op == torch.distributed.ReduceOp.MAX
+        reduced.append(group)
+        for digest in digests:
+            tensor.copy_(torch.maximum(tensor, torch.tensor([digest, -digest])))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    return reduced
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+def test_expert_placement_file_fills_slots_and_maps_routes(monkeypatch, tmp_path, rank):
+    """A rank's slot holds the expert the file puts there, layer by layer, and
+    the layer's id map sends every logical expert to the slot that holds it."""
+    _placement_file(monkeypatch, tmp_path)
+    model = _planned_loader_model(monkeypatch, rank, _HOPPER_MEGA_MOE_APPLY, None)
+    config = model.model.config
+    weights = _checkpoint(config)
+    model.load_weights(_bind_engram_tables(model, weights, tmp_path).items())
+    # Per layer three experts sit on other ranks, six tensors each.
+    assert model.checkpoint_load_report["skipped"]["remote_expert"] == 54
+    width = config.moe_intermediate_size
+    for i, (layer, row) in enumerate(zip(model.model.layers, _PLACEMENT_ROWS)):
+        experts = layer.ffn.experts
+        held = f"layers.{i}.ffn.experts.{row[rank]}"
+        for half, shard in enumerate(("w1", "w3")):
+            for loaded, field in (
+                (experts.w13_weight, "weight"),
+                (experts.w13_weight_scale, "scale"),
+            ):
+                torch.testing.assert_close(
+                    loaded[0].chunk(2, 0)[half][:width],
+                    weights[f"{held}.{shard}.{field}"].view(torch.uint8),
+                    rtol=0,
+                    atol=0,
+                )
+        torch.testing.assert_close(
+            experts.w2_weight[0][:, : width // 2],
+            weights[f"{held}.w2.weight"].view(torch.uint8),
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            experts.w2_weight_scale[0][:, : width // 32],
+            weights[f"{held}.w2.scale"].view(torch.uint8),
+            rtol=0,
+            atol=0,
+        )
+        id_map = experts.plan["expert_id_map"]
+        assert id_map.dtype == torch.int64
+        # One slot per rank: slot p of the layer is rank p's only slot.
+        assert id_map.tolist() == [row.index(expert) for expert in range(4)]
+
+
+def test_expert_placement_file_needs_a_kernel_that_maps_expert_ids(
+    monkeypatch, tmp_path
+):
+    """Any other kernel would run placed weights with unmapped ids. The load
+    refuses the file before it reads a weight, and issues no collective."""
+    _placement_file(monkeypatch, tmp_path)
+    model = _planned_loader_model(
+        monkeypatch, 0, "triton_bf16_precomputed_moe_apply", object()
+    )
+    reduced = _ep_peers(monkeypatch)
+    rest = _bind_engram_tables(model, _checkpoint(model.model.config), tmp_path)
+    with pytest.raises(ValueError, match="does not map routed expert ids") as error:
+        model.load_weights(rest.items())
+    assert str(error.value).startswith(f"{EXPERT_PLACEMENT_ENV}: ")
+    assert reduced == []
+    MoELayer.process_weights_after_loading.assert_not_called()
+    assert not hasattr(model, "checkpoint_load_report")
+
+
+@pytest.mark.parametrize(
+    "mine,peers",
+    [
+        ("file", ("file", "none")),
+        ("file", ("file", "other")),
+        ("none", ("file", "file")),
+        ("unreadable", ("file", "file")),
+    ],
+)
+def test_ep_ranks_with_different_placement_files_all_refuse(
+    monkeypatch, tmp_path, mine, peers
+):
+    """A rank without the file, with another one or with one it cannot read is
+    found by the group's comparison, before any rank checks its own file or
+    reads a weight: every rank raises, none waits for a peer that stopped."""
+    _placement_file(monkeypatch, tmp_path)
+    digest = expert_placement_identity().digest
+    if mine == "none":
+        monkeypatch.delenv(EXPERT_PLACEMENT_ENV)
+    elif mine == "unreadable":
+        monkeypatch.setenv(EXPERT_PLACEMENT_ENV, str(tmp_path / "missing.json"))
+    group = object()
+    model = _planned_loader_model(monkeypatch, 0, _HOPPER_MEGA_MOE_APPLY, group)
+    sent = {"file": digest, "none": 0, "other": digest + 2}
+    reduced = _ep_peers(monkeypatch, *(sent[peer] for peer in peers))
+    rest = _bind_engram_tables(model, _checkpoint(model.model.config), tmp_path)
+    with pytest.raises(RuntimeError, match="EP ranks disagree") as error:
+        model.load_weights(rest.items())
+    assert EXPERT_PLACEMENT_ENV in str(error.value)
+    assert reduced == [group]
+    assert not hasattr(model, "checkpoint_load_report")
+    assert all(
+        "expert_id_map" not in layer.ffn.experts.plan for layer in model.model.layers
+    )
+
+
+def test_placement_file_no_rank_can_read_is_refused_by_every_rank(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv(EXPERT_PLACEMENT_ENV, str(tmp_path / "missing.json"))
+    group = object()
+    model = _planned_loader_model(monkeypatch, 0, _HOPPER_MEGA_MOE_APPLY, group)
+    reduced = _ep_peers(monkeypatch, -1, -1, -1)
+    rest = _bind_engram_tables(model, _checkpoint(model.model.config), tmp_path)
+    with pytest.raises(ValueError, match="cannot read the placement"):
+        model.load_weights(rest.items())
+    assert reduced == [group]
+    assert not hasattr(model, "checkpoint_load_report")
+
+
+@pytest.mark.parametrize("placed", [False, True])
+def test_agreeing_ep_ranks_are_compared_once(monkeypatch, tmp_path, placed):
+    """One collective settles the EP group for every layer, the load and the
+    warmups, with a placement file and without one."""
+    digest = 0
+    if placed:
+        _placement_file(monkeypatch, tmp_path)
+        digest = expert_placement_identity().digest
+    else:
+        monkeypatch.delenv(EXPERT_PLACEMENT_ENV, raising=False)
+    group = object()
+    model = _planned_loader_model(monkeypatch, 0, _HOPPER_MEGA_MOE_APPLY, group)
+    reduced = _ep_peers(monkeypatch, digest, digest, digest)
+    rest = _bind_engram_tables(model, _checkpoint(model.model.config), tmp_path)
+    model.load_weights(rest.items())
+    for layer in model.model.layers:
+        layer.ffn.warmup()
+    assert reduced == [group]
+    assert all(
+        ("expert_id_map" in layer.ffn.experts.plan) == placed
+        for layer in model.model.layers
+    )
 
 
 @pytest.mark.parametrize(

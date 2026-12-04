@@ -683,6 +683,40 @@ All EP ranks select the same workspace capacity from the maximum row count,
 including ranks with zero rows. FlashInfer pools equal workspaces across
 layers and reuses their addresses for CUDA graph replay.
 
+An EP group that spans nodes (for example DP16/EP16 on two 8-GPU nodes) takes
+FlashInfer's internode path: the runtime reports the EP ranks per node in
+`plan["ep_ranks_per_node"]` and the adapter passes `ranks_per_node` and
+`enable_nccl_gin`. Tokens then cross nodes over NCCL GIN and NVSHMEM is not
+initialised; this needs a FlashInfer build that has the internode MXFP4 path
+and the `hopper-mega-moe-internode` extra (`nccl4py`, NCCL 2.32.3). The
+ranks of a node must be consecutive EP ranks.
+
+For the DSV4.1-Flash target shape on a 78-SM Hopper the adapter passes a
+measured tactic per workspace capacity (`_HOPPER_MEGA_MOE_TACTICS`), keyed by
+the EP size and the ranks per node; other shapes, devices and capacities keep
+FlashInfer's heuristic. `TOKENSPEED_HOPPER_MEGA_MOE_TUNED_TACTICS=0` turns the
+table off.
+
+`TOKENSPEED_HOPPER_MEGA_MOE_FC2_ACT_SCALE_K` (64 or 128) pins the FC1-output
+channels per FC2-activation scale for every Hopper MegaMoE layer. Unset keeps
+FlashInfer's default, which newer FlashInfer picks by expert count and top-k
+(128 for 384 experts with top-6, 64 otherwise). The value changes the outputs
+slightly.
+
+`plan["expert_id_map"]` (an integer `[num_experts]` tensor, logical expert id
+to slot) permutes the experts over the EP ranks: the adapter maps the routed
+ids with one gather before the kernel, and rank `r` must hold the weights of
+the logical experts in slots `[r * n / EP, (r + 1) * n / EP)`. The runtime
+sets it from `TOKENSPEED_MOE_EXPERT_PLACEMENT=<file>` for DSV4.1, checks
+before it loads a weight that every EP rank read the same file and loads each
+rank's slots accordingly. A file with replicas (format 2) builds the layers
+with its slot count, so `num_experts` of the layer counts slots and the map
+has one entry per routed expert; the tuned tactic table stays keyed by the
+routed experts. `TOKENSPEED_MOE_LOAD_PROFILE=<directory>`
+writes each rank's per-layer route counts, from which a placement is solved.
+Both file formats are described in
+`python/tokenspeed/runtime/moe/expert_file_placement.py`.
+
 ## Qwen4 MXFP4 MegaMoE
 
 Qwen4 MXFP4 checkpoints can use `--moe-backend mega_moe` (or its

@@ -24,6 +24,7 @@ import functools
 import logging
 
 import torch
+import torch.distributed as dist
 from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
 from tokenspeed_kernel.ops.moe import moe_topk
 from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
@@ -41,6 +42,7 @@ from tokenspeed.runtime.layers.moe.topk import (
     StandardTopKOutput,
     TopK,
     TopKOutput,
+    balanced_router_logits,
     simulated_router_logits,
 )
 from tokenspeed.runtime.layers.moe.utils import (
@@ -51,12 +53,31 @@ from tokenspeed.runtime.layers.moe.utils import (
 )
 from tokenspeed.runtime.layers.quantization import Fp8Config, Mxfp4Config
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
+from tokenspeed.runtime.moe.expert_file_placement import (
+    EXPERT_PLACEMENT_ENV,
+    LOAD_MODES,
+    LayerLoadCounter,
+    expert_load_profile,
+    expert_placement_identity,
+    expert_placement_slots,
+)
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 logger = logging.getLogger(__name__)
+
+# MoE kernels that map routed expert ids through plan["expert_id_map"]
+# (logical expert id -> placed slot), by the name the kernel plan reports.
+# Every other kernel takes the routed ids as they are and would address the
+# slot numbered like the logical expert.
+_EXPERT_ID_MAP_KERNELS = frozenset({"flashinfer_hopper_mxfp4_mega_moe_apply"})
+
+# EP process groups whose ranks this process has compared; see
+# DeepseekV4MoE.check_ep_group_agreement. The entries keep the groups alive,
+# so the identity test stays valid for the life of the process.
+_agreed_ep_groups: list[object] = []
 
 
 def _deepseek_v4_mega_moe_max_num_tokens() -> int:
@@ -136,6 +157,8 @@ class DeepseekV4TopK(TopK):
         routed_scaling_factor: float,
         hash_routing: bool,
         weights_dtype: torch.dtype,
+        ep_rank: int = 0,
+        ep_size: int = 1,
     ) -> None:
         super().__init__(
             top_k=top_k,
@@ -145,6 +168,9 @@ class DeepseekV4TopK(TopK):
         )
         self.hash_routing = hash_routing
         self.weights_dtype = weights_dtype
+        # For TOKENSPEED_MOE_ROUTING_SIMULATION=balanced only.
+        self.ep_rank = ep_rank
+        self.ep_size = ep_size
 
     def forward(
         self,
@@ -159,7 +185,11 @@ class DeepseekV4TopK(TopK):
             if routing_correction_bias is None
             else routing_correction_bias
         )
-        if self.simulate_routing:
+        if self.simulate_balanced_routing:
+            router_logits = balanced_router_logits(
+                router_logits, self.topk_config.top_k, self.ep_rank, self.ep_size
+            )
+        elif self.simulate_routing:
             router_logits = simulated_router_logits(router_logits)
         topk_weights, topk_ids = moe_topk(
             router_logits,
@@ -195,6 +225,20 @@ def _deepseek_v4_routed_expert_quant_config(
         ),
         False,
     )
+
+
+def _load_mode(ctx: ForwardContext | None) -> int:
+    """Row of the load counters a forward counts into (see ``LOAD_MODES``)."""
+    mode = None if ctx is None else ctx.forward_mode
+    if mode is None:
+        return LOAD_MODES.index("other")
+    if mode.is_extend():
+        return LOAD_MODES.index("extend")
+    if mode.is_decode():
+        return LOAD_MODES.index("decode")
+    if mode.is_mixed():
+        return LOAD_MODES.index("mixed")
+    return LOAD_MODES.index("other")
 
 
 class DeepseekV4MoE(nn.Module):
@@ -319,9 +363,27 @@ class DeepseekV4MoE(nn.Module):
         routed_quant_config, _ = _deepseek_v4_routed_expert_quant_config(
             config, quant_config
         )
+        # Expert slots of this layer over the EP group: the routed experts,
+        # plus the replica slots of a placement file that replicates some
+        # (TOKENSPEED_MOE_EXPERT_PLACEMENT, format 2). The router keeps
+        # n_routed_experts logical experts; only the expert weights and the
+        # MoE kernel see the slots.
+        #
+        # Nothing about the file is refused here. A rank that stopped over
+        # its own file while it builds the model would leave its peers waiting
+        # in the EP group's comparison of the file (check_ep_group_agreement);
+        # an unreadable file, a slot count that does not divide over the EP
+        # ranks and a backend that cannot place experts are all raised after
+        # that comparison, when the weights load.
+        try:
+            self.num_expert_slots = expert_placement_slots(config.n_routed_experts)
+        except ValueError:
+            self.num_expert_slots = config.n_routed_experts
+        if not self.use_mega_moe or self.num_expert_slots % mapping.moe.ep_size:
+            self.num_expert_slots = config.n_routed_experts
         self.experts = MoELayer(
             top_k=config.num_experts_per_tok,
-            num_experts=config.n_routed_experts,
+            num_experts=self.num_expert_slots,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
             quant_config=routed_quant_config,
@@ -352,7 +414,174 @@ class DeepseekV4MoE(nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             hash_routing=self.gate.tid2eid is not None,
             weights_dtype=self.experts.topk_weights_dtype,
+            # Only a collective backend gives each EP rank its own rows; the
+            # others run the same gathered rows on every rank, which must
+            # then choose the same experts.
+            ep_rank=mapping.moe.ep_rank if self.owns_ep_communication else 0,
+            ep_size=mapping.moe.ep_size if self.owns_ep_communication else 1,
         )
+        # Digest of the expert placement file this layer's routes follow; 0
+        # for contiguous ownership (see set_expert_placement).
+        self._expert_placement_digest = 0
+        # Route counters of TOKENSPEED_MOE_LOAD_PROFILE; None when unset, and
+        # then no forward launches anything for them.
+        profile = expert_load_profile()
+        self._load_counter: LayerLoadCounter | None = (
+            None
+            if profile is None
+            else profile.counter(
+                layer_index=layer_index,
+                num_experts=config.n_routed_experts,
+                top_k=config.num_experts_per_tok,
+                ep_rank=mapping.moe.ep_rank,
+                ep_size=mapping.moe.ep_size,
+                # Without a collective backend an EP layer's input is the
+                # all-gather of its group's rows.
+                own_rows=self.owns_ep_communication
+                or not (
+                    mapping.moe.has_tp_ep
+                    and mapping.attn.tp_size != mapping.moe.tp_ep_size
+                ),
+            )
+        )
+
+    def set_expert_placement(
+        self, logical_to_physical: torch.Tensor, digest: int
+    ) -> None:
+        """Route this layer's experts through a placement.
+
+        The router keeps logical expert ids. The MoE kernel's adapter maps
+        them through ``logical_to_physical`` right before the kernel, so the
+        kernel addresses the slots the checkpoint loader filled from the same
+        placement.
+
+        Args:
+            logical_to_physical: int32 ``[n_routed_experts]``, logical expert
+                id -> slot; rank ``r`` owns slots
+                ``[r * n / EP, (r + 1) * n / EP)`` of the layer's ``n`` slots.
+            digest: Digest of the placement file, compared across the EP
+                ranks by check_ep_group_agreement.
+
+        Raises:
+            ValueError: The selected MoE kernel does not map expert ids, the
+                map is not this layer's, or ``digest`` is not that of the file
+                named by the environment.
+        """
+        self._require_expert_id_map_kernel()
+        expected = (self.config.n_routed_experts,)
+        if (
+            tuple(logical_to_physical.shape) != expected
+            or logical_to_physical.dtype != torch.int32
+        ):
+            raise ValueError(
+                f"expert placement map must be int32 {expected}, got "
+                f"{logical_to_physical.dtype} {tuple(logical_to_physical.shape)}"
+            )
+        # The EP ranks are compared by the bytes this process first read from
+        # the environment's file.
+        identity = expert_placement_identity()
+        if identity is None or identity.digest != digest:
+            raise ValueError(
+                f"{EXPERT_PLACEMENT_ENV}: the placement to apply has digest "
+                f"{digest}, the file this process first read has "
+                f"{None if identity is None else identity.digest}. Do not "
+                "replace the file while an engine starts."
+            )
+        # The adapter gathers int64 ids, so an int64 map makes that its only
+        # extra launch.
+        self.experts.plan["expert_id_map"] = logical_to_physical.to(torch.int64)
+        self._expert_placement_digest = digest
+
+    def _require_expert_id_map_kernel(self) -> None:
+        """Refuse a placement unless the selected MoE kernel maps expert ids.
+
+        Decided from the kernel plan, not from the backend or the platform:
+        any other kernel (DeepGEMM MegaMoE, DeepEP, a per-rank kernel) would
+        run with placed weights and unmapped ids, wrong experts and no error.
+        """
+        kernel = self.experts.plan.get("apply_kernel_name")
+        if not self.use_mega_moe or kernel not in _EXPERT_ID_MAP_KERNELS:
+            raise ValueError(
+                f"{EXPERT_PLACEMENT_ENV}: the selected MoE kernel ({kernel}) does "
+                "not map routed expert ids to placed slots. An expert placement "
+                "file needs --moe-backend mega_moe resolving to one of "
+                f"{sorted(_EXPERT_ID_MAP_KERNELS)}; unset the variable otherwise."
+            )
+
+    def check_ep_group_agreement(self) -> None:
+        """Fail unless the ranks of the EP group read the same placement file.
+
+        Every rank process reads TOKENSPEED_MOE_EXPERT_PLACEMENT from its own
+        environment. A rank started without the file, or with another one,
+        would hold other experts in its slots than its peers route to, with
+        no error. Compared is the digest of the file's bytes, 0 for no file
+        and -1 for a file that cannot be read.
+
+        One collective per EP group and process, issued by the first call on
+        a layer whose kernel maps expert ids: the file is per process, so it
+        settles every MoE stack on the group (the target's and the draft's)
+        and later calls. The model calls before it checks this rank's own
+        file, because a rank that refused its file alone would leave its
+        peers waiting for it in a collective; warmup() calls again for a
+        model that did not. Layers on any other kernel refuse a placement
+        when it is applied and issue nothing.
+
+        Default path: with the variable unset this is the one thing a start
+        on such a kernel does that it did not do before. That first call
+        issues one all-reduce of two int64 (both zero then) on the EP device
+        group and reads it back on the host. No forward is affected. It is
+        not skipped when this rank's variable is unset: the rank that lacks
+        the file is the one the check exists for, and skipping it there would
+        leave its peers waiting in the collective.
+
+        Raises:
+            RuntimeError: The ranks do not hold the same file.
+            ValueError: No rank can read its file.
+        """
+        group = self.experts.plan.get("process_group")
+        if (
+            self.experts.plan.get("apply_kernel_name") not in _EXPERT_ID_MAP_KERNELS
+            or group is None
+            or any(agreed is group for agreed in _agreed_ep_groups)
+        ):
+            return
+        unreadable: ValueError | None = None
+        try:
+            identity = expert_placement_identity()
+            digest = 0 if identity is None else identity.digest
+        except ValueError as error:
+            # Compared all the same: raised here, it would stop this rank
+            # alone, before the collective its peers wait in.
+            identity, digest, unreadable = None, -1, error
+        # One max-reduce of (v, -v) yields the largest and the smallest
+        # digest of the group.
+        extremes = torch.tensor(
+            [digest, -digest], dtype=torch.int64, device=self.gate.weight.device
+        )
+        dist.all_reduce(extremes, op=dist.ReduceOp.MAX, group=group)
+        largest, negated_smallest = extremes.tolist()
+        smallest = -negated_smallest
+        if largest != smallest:
+            raise RuntimeError(
+                "EP ranks disagree on the MoE expert placement: this rank's "
+                f"digest is {digest}, the group's digests range from {smallest} "
+                f"to {largest} (0 = no placement, -1 = unreadable file). Give "
+                f"every rank the same {EXPERT_PLACEMENT_ENV} file."
+            ) from unreadable
+        if unreadable is not None:
+            # No rank could read its file; each reports its own reason.
+            raise unreadable
+        _agreed_ep_groups.append(group)
+        logger.info(
+            f"EP group of rank {self.mapping.moe.ep_rank} agrees on the expert "
+            f"placement: {'none' if identity is None else f'digest {digest}'}"
+        )
+
+    def _record_expert_load(
+        self, topk_output: TopKOutput, ctx: ForwardContext | None
+    ) -> None:
+        if self._load_counter is not None:
+            self._load_counter.record(topk_output.topk_ids, _load_mode(ctx))
 
     def process_weights_after_loading(self, module: nn.Module) -> None:
         # Loaders call this once per module. The sharded-state loader calls it
@@ -404,6 +633,17 @@ class DeepseekV4MoE(nn.Module):
         )
 
     def warmup(self) -> None:
+        if self._load_counter is not None:
+            # Sized for the layer's row capacity where the kernel plan has
+            # one, so the counters' row buffer never grows under graphs.
+            self._load_counter.allocate(
+                self.gate.weight.device,
+                self.experts.plan.get("persistent_max_num_tokens_per_gpu"),
+            )
+        id_map = self.experts.plan.get("expert_id_map")
+        if id_map is not None and id_map.device != self.gate.weight.device:
+            self.experts.plan["expert_id_map"] = id_map.to(self.gate.weight.device)
+        self.check_ep_group_agreement()
         warmup = self.experts.plan.get("warmup")
         if warmup is not None:
             if not self.experts._weights_processed:
@@ -509,6 +749,7 @@ class DeepseekV4MoE(nn.Module):
         )
         with nvtx_range("moe_select_experts"):
             topk_output = self._compute_topk_output(hidden_states, input_ids)
+        self._record_expert_load(topk_output, ctx)
         if self.shared_expert_fused:
             # The routed output already includes the shared expert.
             with nvtx_range("moe_collective_experts"):
@@ -555,6 +796,7 @@ class DeepseekV4MoE(nn.Module):
             return hidden_states if out is None else out.copy_(hidden_states)
         with nvtx_range("moe_select_experts"):
             topk_output = self._compute_topk_output(hidden_states, input_ids)
+        self._record_expert_load(topk_output, None)
         deferred_finalize = (
             hidden_states.dtype == torch.bfloat16
             and self.experts.supports_deferred_cuda_finalize

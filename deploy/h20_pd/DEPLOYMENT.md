@@ -147,6 +147,83 @@ These values are not universal defaults and do not fix an incompatible native
 library. Validate HCA order, GID index and traffic class with the actual fabric;
 do not copy a different cluster's GID/SL settings blindly.
 
+## MegaMoE D: two-node DP16/EP16
+
+`decode_mega.sh` runs the fused Hopper MXFP4 MegaMoE on one node
+(`D_NNODES=1`, the same DP8/EP8 as `decode.sh` with the backend pinned) or on
+two nodes as one logical D worker with 16 DP/EP ranks:
+
+```bash
+export D_HOST=192.0.2.11
+export NCCL_HOME=/path/to/site-packages/nvidia/nccl
+D_NNODES=2 NODE_RANK=0 D_LOCAL_HOST=192.0.2.11 bash decode_mega.sh > d0.log 2>&1 &
+# second D node
+D_NNODES=2 NODE_RANK=1 D_LOCAL_HOST=192.0.2.12 bash decode_mega.sh > d1.log 2>&1 &
+```
+
+Across nodes the kernel does not use NVSHMEM. Each GPU reads its seven node
+peers over NVLink as before; a token crosses RDMA once per remote node,
+through NCCL GIN, to the GPU with the same index there, which serves it to
+that node's experts and returns one partial sum per token. Requirements:
+
+- a FlashInfer build with the internode MXFP4 path (`ranks_per_node` /
+  `enable_nccl_gin` on `Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig`);
+  0.7.3 does not have it. It was run on FlashInfer PR 5374 at `2756820`
+  and, since 2026-11-30, at `12a7779`, each with the internode MXFP4 change
+  on top;
+- `nccl4py` 0.6.0 and `llvmlite` (the kernel package's
+  `hopper-mega-moe-internode` extra) and NCCL 2.32.3 (`nvidia-nccl-cu13`,
+  installed separately because torch pins its own), with `NCCL_HOME` pointing
+  at that NCCL and the process loading that same library: the kernel links
+  NCCL's device code, and with another NCCL version it falls back to a slower
+  call path or fails to load;
+- GPUDirect RDMA (`nvidia_peermem`) and one RDMA NIC per GPU, the same GPU
+  order on both nodes;
+- ranks 0-7 on the first node and 8-15 on the second (what `--nnodes 2`
+  gives).
+
+`MEGA_MOE_MAX_ROWS` (default 96) is the row capacity per rank of the MegaMoE
+workspaces; a request contributes 6 verify rows, so 96 covers 16 requests per
+GPU. Every distinct workspace opens its own NCCL communicator at load time,
+which adds a few seconds per capacity.
+
+Tactics: for the target model's shape on a 78-SM device the adapter passes
+its own tactic per workspace capacity, for EP8 on one node and for EP16 on two
+(`_HOPPER_MEGA_MOE_TACTICS` in `tokenspeed_kernel/ops/moe/flashinfer.py`);
+`TOKENSPEED_HOPPER_MEGA_MOE_TUNED_TACTICS=0` restores FlashInfer's selection.
+
+FC2 activation scales: the kernel quantizes the FC1 output with one scale per
+64 or 128 channels, which changes the outputs slightly. FlashInfer `2756820`
+used 128 everywhere; `12a7779` uses 128 for 384 experts with top-6 and 64
+otherwise, so the draft model and a placement with replica slots get 64 there.
+`TOKENSPEED_HOPPER_MEGA_MOE_FC2_ACT_SCALE_K=128` (or `64`) pins one value for
+every MegaMoE layer; unset keeps FlashInfer's choice.
+
+Workspaces: every distinct row capacity is a workspace, and across nodes each
+workspace keeps its own NCCL communicator whose progress thread polls a CPU
+core. `TOKENSPEED_HOPPER_MEGA_MOE_CAPACITIES` (comma-separated rows, e.g.
+`8,16,32,64,128,192` for 1 to 32 requests) replaces the power-of-two ladder;
+set it whenever the row limit is large (an engine that also prefills), or a
+rank ends up with more polling threads than cores.
+
+Expert placement: `TOKENSPEED_MOE_EXPERT_PLACEMENT=<file>` places the routed
+experts over the EP ranks, with or without replica slots, and
+`TOKENSPEED_MOE_LOAD_PROFILE=<directory>` records the load a file is solved
+from; see `acceptance/README.md`.
+
+Status: the kernel and the adapter (`test_flashinfer_hopper_mega_moe.py`,
+internode and expert-map cases) pass at EP16 on two 8-GPU nodes of 78-SM
+H100s, and the full server has run there as one aggregated engine on real
+text. `acceptance/README.md` has the method and the numbers. In short: with an
+even expert load EP16 is 8-14% faster per decode step than EP8 from 2 to 8
+requests per GPU, as the kernel benchmark predicts; on real text, whose
+routing touches few experts per launch, EP16 with a permutation placement is
+level with EP8 from 4 to 16 requests per GPU (within 2%) and slower at 1-2
+and at 32. A placement solved from a profile without filler rows makes both
+sizes 1-3% faster and does not change that; replica slots that take traffic
+make both slower. The fixed cross-node cost of a launch (65-80 us in the
+engine) is what stands between the two.
+
 ## Readiness and smoke test
 
 Wait for weight loading, tuning and Graph capture to finish, then inspect:
