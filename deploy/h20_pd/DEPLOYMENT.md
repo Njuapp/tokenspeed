@@ -149,6 +149,11 @@ do not copy a different cluster's GID/SL settings blindly.
 
 ## MegaMoE D: two-node DP16/EP16
 
+> For a complete step-by-step Chinese user guide covering branch pairing,
+> installation, environment verification, aggregated & PD launch commands,
+> static EPLB, env knobs, and troubleshooting, see
+> [H20_EP16_MEGAMOE_GUIDE.md](H20_EP16_MEGAMOE_GUIDE.md).
+
 `decode_mega.sh` runs the fused Hopper MXFP4 MegaMoE on one node
 (`D_NNODES=1`, the same DP8/EP8 as `decode.sh` with the backend pinned) or on
 two nodes as one logical D worker with 16 DP/EP ranks:
@@ -225,18 +230,18 @@ GPU holds 16 instead of 8 draft experts per stage. No effect on a one-node
 engine. A rank that does not see the variable while its peers do stops the
 start with a message instead of hanging.
 
-Status: the kernel and the adapter (`test_flashinfer_hopper_mega_moe.py`,
-internode and expert-map cases) pass at EP16 on two 8-GPU nodes of 78-SM
-H100s, and the full server has run there as one aggregated engine on real
-text. `acceptance/README.md` has the method and the numbers. In short: with an
-even expert load EP16 is 8-14% faster per decode step than EP8 from 2 to 8
-requests per GPU, as the kernel benchmark predicts; on real text, whose
-routing touches few experts per launch, EP16 with a permutation placement is
-level with EP8 from 4 to 16 requests per GPU (within 2%) and slower at 1-2
-and at 32. A placement solved from a profile without filler rows makes both
-sizes 1-3% faster and does not change that; replica slots that take traffic
-make both slower. The fixed cross-node cost of a launch (65-80 us in the
-engine) is what stands between the two.
+Status: the kernel, adapter (`test_flashinfer_hopper_mega_moe.py`), and
+FlashInfer internode/multirank pytest suites pass at EP16 on two 8-GPU 78-SM
+Hopper nodes, and the full aggregated server has been verified there on real
+text with static EPLB permutation placement and
+`TOKENSPEED_DSPARK_NODE_LOCAL_MOE=1`. With the paired FlashInfer
+`perf/h20-mxfp4-ep16-internode` branch (fused staging, `THREAD_PUT`,
+`fc2_row_store`, K256 FC1/FC2 pipelining, and prefill `early_return`) and
+updated built-in tactics, real-text EP16 decode step times at 1 / 2 / 4 / 8 /
+16 / 32 requests per GPU are 19.46 / 21.78 / 25.35 / 30.68 / 44.31 / 74.53 ms
+(beating upgraded EP8 by 1.0–7.9% across 2–16 requests per GPU); see
+[H20_EP16_MEGAMOE_GUIDE.md](H20_EP16_MEGAMOE_GUIDE.md) and
+`acceptance/README.md` for full details and historical baselines.
 
 ## Readiness and smoke test
 

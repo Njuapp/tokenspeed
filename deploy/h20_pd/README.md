@@ -136,3 +136,4 @@ FlashInfer AOT模块，不重新编译TS或安装依赖，继承已有CUDA兼容
 This directory contains the historical non-DeepEP DP8 baseline launchers, not an EP16 Humming deployment. Use an installed Python environment compatible with this branch and an SMG version supporting the listed TokenSpeed options. TS_ROOT defaults to the repository containing this directory; set it explicitly after copying this folder elsewhere. CONFIG may point to an edited config.example.sh. For command inspection use DRY_RUN=1.
 
 完整部署、SMG 与 DeepEP EP8/EP16 测试请参阅 [DEPLOYMENT.md](DEPLOYMENT.md)。
+**H20 跨机 EP16 MXFP4 MegaMoE 端到端安装、配置、启动与验收完整指南**请参阅 [H20_EP16_MEGAMOE_GUIDE.md](H20_EP16_MEGAMOE_GUIDE.md)。
